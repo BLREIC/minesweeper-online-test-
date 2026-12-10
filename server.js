@@ -221,7 +221,6 @@ function startCoop(room, cfg, seed, startIdx) {
   const b = MSCore.generateBoard(room.gameplay, cfg.rows, cfg.cols, cfg.mines, startIdx, seed);
   const revealed = new Uint8Array(cfg.rows * cfg.cols);
   const flagged = new Uint8Array(cfg.rows * cfg.cols);
-  // 预开中心区（同样保证首开安全）
   MSCore.revealCascade(b.mine, b.num, revealed, startIdx, nb);
   const revealedCount = MSCore.countRevealedSafe(revealed, b.mine);
   room.game = {
@@ -230,27 +229,28 @@ function startCoop(room, cfg, seed, startIdx) {
     totalSafe: cfg.rows * cfg.cols - cfg.mines,
     phase: 'playing', boom: -1,
   };
-  // 通知开始 + 首个状态
   broadcast(room, { t: 'start', mode: 'coop', diff: room.diff, gameplay: room.gameplay, rows: cfg.rows, cols: cfg.cols, mines: cfg.mines, players: roomPlayerList(room) });
-  broadcastCoop(room);
-}
-function broadcastCoop(room) {
-  const g = room.game; if (!g) return;
-  const revealedList = [];
-  for (let i = 0; i < g.revealed.length; i++) if (g.revealed[i] && !g.mine[i]) revealedList.push([i, g.num[i]]);
+  // 合作模式：把雷盘下发（双方本地持有 mine，自行算号 => 点击可本地即时渲染，无需等待往返）
+  const initList = [];
+  for (let i = 0; i < revealed.length; i++) if (revealed[i] && !b.mine[i]) initList.push([i, b.num[i]]);
   const flags = [];
-  for (let i = 0; i < g.flagged.length; i++) if (g.flagged[i]) flags.push(i);
-  const msg = {
-    t: 'coopState', rows: g.rows, cols: g.cols, mines: g.mines,
-    revealed: revealedList, flags, phase: g.phase, boom: g.boom,
-    revealedCount: g.revealedCount, totalSafe: g.totalSafe,
-  };
+  for (let i = 0; i < flagged.length; i++) if (flagged[i]) flags.push(i);
+  broadcast(room, {
+    t: 'coopInit', rows: cfg.rows, cols: cfg.cols, mines: cfg.mines,
+    mine: Array.from(b.mine), revealed: initList, flags,
+    phase: 'playing', boom: -1, revealedCount, totalSafe: room.game.totalSafe,
+  });
+}
+// 构造增量消息（只携带本次变化的格子），合作模式大幅减少流量与重绘
+function coopDeltaMsg(g, extra) {
+  const msg = { t: 'coopDelta', phase: g.phase, boom: g.boom, revealedCount: g.revealedCount, totalSafe: g.totalSafe };
+  if (extra) for (const k in extra) msg[k] = extra[k];
   if (g.phase === 'lost') {
     const minesList = [];
     for (let i = 0; i < g.mine.length; i++) if (g.mine[i]) minesList.push(i);
     msg.minesList = minesList;
   }
-  broadcast(room, msg);
+  return msg;
 }
 function handleCoopAction(conn, m) {
   const room = rooms.get(conn.roomCode); if (!room || room.mode !== 'coop' || !room.game) return;
@@ -260,23 +260,25 @@ function handleCoopAction(conn, m) {
   if (kind === 'flag') {
     if (g.revealed[i]) return;
     g.flagged[i] = g.flagged[i] ? 0 : 1;
-    broadcastCoop(room); return;
+    broadcast(room, coopDeltaMsg(g, { flags: [[i, g.flagged[i]]] })); return;
   }
   if (kind === 'reveal') {
     if (g.revealed[i] || g.flagged[i]) return;
     const r = MSCore.revealCascade(g.mine, g.num, g.revealed, i, g.nb);
-    if (r.hitMine) { g.phase = 'lost'; g.boom = i; broadcastCoop(room); return; }
-    if (r.list.length) { g.revealedCount = MSCore.countRevealedSafe(g.revealed, g.mine); g.lastBy = { id: conn.id, name: defName(conn) }; }
+    if (r.hitMine) { g.phase = 'lost'; g.boom = i; broadcast(room, coopDeltaMsg(g, { revealed: [] })); return; }
+    g.revealedCount = MSCore.countRevealedSafe(g.revealed, g.mine);
     if (g.revealedCount >= g.totalSafe) g.phase = 'won';
-    broadcastCoop(room); return;
+    const del = r.list.filter(x => !g.mine[x]).map(x => [x, g.num[x]]);
+    broadcast(room, coopDeltaMsg(g, { revealed: del, lastBy: defName(conn) })); return;
   }
   if (kind === 'chord') {
     if (!g.revealed[i]) return;
     const r = MSCore.applyChord(g.mine, g.num, g.revealed, g.flagged, i, g.nb);
-    if (r.hitMine) { g.phase = 'lost'; g.boom = r.mineIdx; broadcastCoop(room); return; }
-    if (r.list.length) { g.revealedCount = MSCore.countRevealedSafe(g.revealed, g.mine); g.lastBy = { id: conn.id, name: defName(conn) }; }
+    if (r.hitMine) { g.phase = 'lost'; g.boom = r.mineIdx; broadcast(room, coopDeltaMsg(g, { revealed: [] })); return; }
+    g.revealedCount = MSCore.countRevealedSafe(g.revealed, g.mine);
     if (g.revealedCount >= g.totalSafe) g.phase = 'won';
-    broadcastCoop(room); return;
+    const del = r.list.filter(x => !g.mine[x]).map(x => [x, g.num[x]]);
+    broadcast(room, coopDeltaMsg(g, { revealed: del, lastBy: defName(conn) })); return;
   }
 }
 
@@ -340,7 +342,7 @@ function handleLeave(conn) {
     if (room.mode === 'race' && room.race) { delete room.race.progress[conn.id]; broadcastRace(room); }
   }
   sendRoom(room);
-  if (room.mode === 'coop' && room.status === 'playing') broadcastCoop(room);
+  // 合作模式为增量同步：离开者的操作此前已通过 coopDelta 广播，剩余玩家状态已一致，无需重发整盘
 }
 function cleanup(conn) {
   if (conn.closed) { clients.delete(conn); return; }
